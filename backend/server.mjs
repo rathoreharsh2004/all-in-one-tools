@@ -10,13 +10,17 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const app=express();
+app.use((req,res,next)=>{const origin=req.headers.origin;if(origin&&(/^https:\/\/all-in-one-tools-preview\.harshrathore1640\.workers\.dev$/.test(origin)||/^http:\/\/localhost:\d+$/.test(origin))){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');res.setHeader('Access-Control-Allow-Headers','Content-Type');}if(req.method==='OPTIONS')return res.status(204).end();next()});
+const hits=new Map();
+app.use('/api',(req,res,next)=>{if(req.method!=='POST')return next();const ip=req.ip||'unknown',now=Date.now(),record=hits.get(ip)||{since:now,count:0};if(now-record.since>900000){record.since=now;record.count=0}record.count++;hits.set(ip,record);if(record.count>12)return res.status(429).json({error:'Rate limit: max 12 actions per 15 minutes'});next()});
+setInterval(()=>{for(const [k,v] of hits)if(Date.now()-v.since>900000)hits.delete(k)},900000).unref();
 app.disable('x-powered-by');
 app.use(express.json({limit:'24kb'}));
 const root=path.join(os.tmpdir(),'all-in-one-video-v1');
 await fsp.mkdir(root,{recursive:true});
 const tasks=new Map();
 let processing=false;
-const MAX_SIZE=80*1024*1024, MAX_DURATION=180, TTL=25*60*1000;
+const MAX_SIZE=60*1024*1024, MAX_DURATION=120, TTL=25*60*1000;
 const allowed=new Set(['.mp4','.webm','.mov','.m4v','.mkv','.avi']);
 const upload=multer({dest:root,limits:{fileSize:MAX_SIZE,files:1},fileFilter:(req,file,cb)=>{
  const ext=path.extname(file.originalname).toLowerCase();
@@ -37,12 +41,13 @@ function run(binary,args,{timeout=100000}={}){
 async function probe(file){
  const r=await run(ffprobe.path,['-v','error','-show_entries','format=duration','-show_entries','stream=codec_type,width,height','-of','json',file],{timeout:12000});
  const data=JSON.parse(r.output),video=data.streams?.find(s=>s.codec_type==='video'),duration=Number(data.format?.duration);
- if(!video||!Number.isFinite(duration)||duration<=0||duration>MAX_DURATION)throw Error('Supported video duration: 1 to 180 seconds');
+ if(!video||!Number.isFinite(duration)||duration<=0||duration>MAX_DURATION)throw Error('Supported video duration: 1 to 120 seconds');
  if(!video.width||!video.height||video.width>3840||video.height>2160)throw Error('Unsupported video dimensions');
  return {duration:Math.round(duration*10)/10,width:video.width,height:video.height};
 }
 function publicJob(t){return {id:t.id,status:t.status,createdAt:t.createdAt,sourceName:t.sourceName,meta:t.meta,outputs:t.outputs,error:t.error||null,analysis:t.analysis||null};}
 function getTask(req,res){const t=tasks.get(req.params.id);if(!t){res.status(404).json({error:'Video session not found or expired'});return null;}return t;}
+app.get('/',(req,res)=>res.type('html').send("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Video Studio Preview</title><style>body{margin:0;background:#f5f8ff;color:#1a2644;font:16px system-ui}main{max-width:900px;margin:35px auto;padding:20px}.card{background:white;padding:25px;border:1px solid #e0e8f8;border-radius:16px;margin:15px 0;box-shadow:0 5px 30px #dae5fa40}h1{font-size:2rem}h2{font-size:1.2rem}label{display:block;margin:15px 0;font-size:.9rem;font-weight:600}input{display:block;max-width:100%;padding:10px;margin-top:5px;border:1px solid #c4d1e5;border-radius:8px}button{background:#275ce0;color:white;border:0;border-radius:9px;padding:12px 18px;margin:5px;cursor:pointer}button:disabled{opacity:.5}video{width:100%;max-height:380px;border-radius:12px;background:#101827}pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#365076}small{color:#576982}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:12px}.output{display:block;padding:10px;margin-top:5px}a{color:#2359c8}</style><main><p><a href=\"https://all-in-one-tools-preview.harshrathore1640.workers.dev/\">← All-in-One Tools</a></p><h1>Video Studio <small>(preview)</small></h1><p>Free lightweight FFmpeg processing. Upload your own authorized video; files are temporarily stored and deleted after 25 minutes. Up to 60 MB and 2 minutes. Scene analysis is heuristic, not AI.</p><section class=\"card\"><h2>1 · Upload</h2><label>Video file<input id=\"file\" type=\"file\" accept=\"video/*\"></label><button id=\"upload\" onclick=\"upload()\">Upload Video</button><p id=\"message\" role=\"status\"></p><video id=\"player\" controls style=\"display:none\"></video></section><section class=\"card\"><h2>2 · Process</h2><div class=\"grid\"><label>Clip start (sec)<input id=\"start\" type=\"number\" value=\"0\" min=\"0\"></label><label>Clip end (sec)<input id=\"end\" type=\"number\" value=\"15\" min=\"1\"></label><label>Watermark X<input id=\"x\" type=\"number\" value=\"10\"></label><label>Watermark Y<input id=\"y\" type=\"number\" value=\"10\"></label><label>Width<input id=\"w\" type=\"number\" value=\"120\"></label><label>Height<input id=\"h\" type=\"number\" value=\"35\"></label></div><button onclick=\"action('clip')\">Trim MP4</button><button onclick=\"action('compress')\">Compress MP4</button><button onclick=\"action('vertical')\">Vertical 9:16</button><button onclick=\"action('watermark')\">Remove selected logo region</button><button onclick=\"action('analyze')\">Suggest scene-based clips</button><p><small>Watermark removal uses FFmpeg delogo on a manually selected rectangle. It is not automatic AI inpainting and may leave artifacts.</small></p><pre id=\"result\"></pre><div id=\"downloads\"></div></section></main><script>let id=null,outputs=new Set(),poller=null;const by=k=>document.getElementById(k);const msg=s=>by('message').textContent=s;async function request(url,opts){let r=await fetch(url,opts),d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}async function upload(){let f=by('file').files[0];if(!f)return msg('Select a video');if(f.size>60*1024*1024)return msg('Max 60 MB');let form=new FormData();form.append('video',f);by('upload').disabled=true;try{msg('Uploading…');let d=await request('/api/upload',{method:'POST',body:form});id=d.id;outputs=new Set();by('downloads').innerHTML='';by('player').src='/api/jobs/'+id+'/source';by('player').style.display='block';by('end').value=Math.min(d.meta.duration,15);msg('Uploaded '+d.sourceName+' · '+d.meta.duration+' seconds')}catch(e){msg(e.message)}finally{by('upload').disabled=false}}async function action(kind){if(!id)return msg('Upload a video first');let payload=kind==='clip'?{start:Number(by('start').value),end:Number(by('end').value)}:kind==='watermark'?{x:+by('x').value,y:+by('y').value,width:+by('w').value,height:+by('h').value}:{};try{msg('Processing '+kind+'…');await request('/api/jobs/'+id+'/'+kind,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(payload)});clearInterval(poller);poller=setInterval(check,1600)}catch(e){msg(e.message)}}async function check(){try{let d=await request('/api/jobs/'+id);if(d.status==='processing')return;clearInterval(poller);msg(d.error||'Processing complete');if(d.analysis)by('result').textContent=JSON.stringify(d.analysis,null,2);for(const o of d.outputs||[]){if(outputs.has(o.file))continue;outputs.add(o.file);let a=document.createElement('a');a.href='/api/jobs/'+id+'/download/'+encodeURIComponent(o.file);a.textContent='Download '+o.kind+' MP4 ('+(o.size/1048576).toFixed(1)+' MB)';a.className='output';by('downloads').append(a)}}catch(e){clearInterval(poller);msg(e.message)}}</script></html>"));
 app.get('/health',(req,res)=>res.json({ok:true,service:'video-processing',version:1,mode:'lightweight-ffmpeg',aiAvailable:false}));
 app.get('/api/jobs/:id',(req,res)=>{const t=getTask(req,res);if(t)res.json(publicJob(t))});
 app.post('/api/upload',upload.single('video'),async(req,res)=>{
@@ -87,7 +92,7 @@ async function transcode(req,res,kind){
  if(kind==='clip'){
   start=Number(b.start);end=Number(b.end);
   if(!validSeconds(start,0,t.meta.duration-1)||!validSeconds(end,start+1,t.meta.duration)||end-start>60)return res.status(400).json({error:'Choose a clip from 1 to 60 seconds within your video'});
-  opts.splice(6,0,'-ss',String(start));
+  opts.splice(7,0,'-ss',String(start));
   opts.push('-t',String(end-start));
  }
  if(kind==='watermark'){
@@ -132,6 +137,6 @@ app.post('/api/jobs/:id/analyze',async(req,res)=>{
  }).catch(e=>{t.error=e.message;t.status='failed'}).finally(()=>{processing=false});
 });
 setInterval(async()=>{const now=Date.now();for(const [key,t] of tasks){if(now-t.createdAt>TTL&&t.status!=='processing'){tasks.delete(key);await fsp.rm(t.source,{force:true});for(const o of t.outputs)await fsp.rm(o.path,{force:true})}}},60000).unref();
-app.use((e,req,res,next)=>res.status(e?.code==='LIMIT_FILE_SIZE'?413:400).json({error:e?.code==='LIMIT_FILE_SIZE'?'Max video upload 80 MB':e.message||'Invalid request'}));
+app.use((e,req,res,next)=>res.status(e?.code==='LIMIT_FILE_SIZE'?413:400).json({error:e?.code==='LIMIT_FILE_SIZE'?'Max video upload 60 MB':e.message||'Invalid request'}));
 const port=Number(process.env.PORT||10000);
 app.listen(port,'0.0.0.0',()=>console.log('Video backend listening on '+port));
