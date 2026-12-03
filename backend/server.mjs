@@ -55,7 +55,7 @@ app.post('/api/upload',upload.single('video'),async(req,res)=>{
  if(!req.file)return res.status(400).json({error:'Select an MP4, MOV, WebM, MKV or AVI video'});
  const file=req.file.path;
  try{
-  const meta=await probe(file),jobId=id(),task={id:jobId,sourceName:path.basename(req.file.originalname).slice(0,120),source:file,meta,createdAt:Date.now(),status:'ready',outputs:[]};
+  const meta=await probe(file),jobId=id(),task={id:jobId,sourceName:path.basename(req.file.originalname).slice(0,120),source:file,sourceMime:req.file.mimetype,meta,createdAt:Date.now(),status:'ready',outputs:[]};
   tasks.set(jobId,task);
   res.status(201).json(publicJob(task));
  }catch(e){await fsp.rm(file,{force:true});res.status(400).json({error:e.message})}
@@ -76,7 +76,7 @@ function serveFile(req,res,file,mime){
   fs.createReadStream(file,{start,end}).pipe(res);
  }else {res.setHeader('Content-Length',size);fs.createReadStream(file).pipe(res)}
 }
-app.get('/api/jobs/:id/source',(req,res)=>{const t=getTask(req,res);if(t)serveFile(req,res,t.source,'video/mp4')});
+app.get('/api/jobs/:id/source',(req,res)=>{const t=getTask(req,res);if(t)serveFile(req,res,t.source,t.sourceMime||'application/octet-stream')});
 app.get('/api/jobs/:id/download/:file',(req,res)=>{
  const t=getTask(req,res);if(!t)return;
  const output=t.outputs.find(o=>o.file===req.params.file);
@@ -93,7 +93,7 @@ async function transcode(req,res,kind){
  if(kind==='clip'){
   start=Number(b.start);end=Number(b.end);
   if(!validSeconds(start,0,t.meta.duration-1)||!validSeconds(end,start+1,t.meta.duration)||end-start>60)return res.status(400).json({error:'Choose a clip from 1 to 60 seconds within your video'});
-  opts.splice(7,0,'-ss',String(start));
+  opts.splice(8,0,'-ss',String(start));
   opts.push('-t',String(end-start));
  }
  if(kind==='watermark'){
