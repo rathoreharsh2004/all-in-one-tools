@@ -10,7 +10,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 const app=express();
-app.use((req,res,next)=>{const origin=req.headers.origin;if(origin&&(/^https:\/\/all-in-one-tools-preview\.harshrathore1640\.workers\.dev$/.test(origin)||/^http:\/\/localhost:\d+$/.test(origin))){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');res.setHeader('Access-Control-Allow-Headers','Content-Type');}if(req.method==='OPTIONS')return res.status(204).end();next()});
+app.use((req,res,next)=>{const origin=req.headers.origin;if(origin&&(/^https:\/\/(?:all-in-one-tools-preview|all-in-one-video-studio)\.harshrathore1640\.workers\.dev$/.test(origin)||/^http:\/\/localhost:\d+$/.test(origin))){res.setHeader('Access-Control-Allow-Origin',origin);res.setHeader('Vary','Origin');res.setHeader('Access-Control-Allow-Methods','GET,POST,OPTIONS');res.setHeader('Access-Control-Allow-Headers','Content-Type');}if(req.method==='OPTIONS')return res.status(204).end();next()});
 const hits=new Map();
 app.use('/api',(req,res,next)=>{if(req.method!=='POST')return next();const ip=req.ip||'unknown',now=Date.now(),record=hits.get(ip)||{since:now,count:0};if(now-record.since>900000){record.since=now;record.count=0}record.count++;hits.set(ip,record);if(record.count>12)return res.status(429).json({error:'Rate limit: max 12 actions per 15 minutes'});next()});
 setInterval(()=>{for(const [k,v] of hits)if(Date.now()-v.since>900000)hits.delete(k)},900000).unref();
