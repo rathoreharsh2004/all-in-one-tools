@@ -1,0 +1,137 @@
+import express from 'express';
+import multer from 'multer';
+import ffmpeg from 'ffmpeg-static';
+import ffprobe from 'ffprobe-static';
+import {spawn} from 'node:child_process';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+
+const app=express();
+app.disable('x-powered-by');
+app.use(express.json({limit:'24kb'}));
+const root=path.join(os.tmpdir(),'all-in-one-video-v1');
+await fsp.mkdir(root,{recursive:true});
+const tasks=new Map();
+let processing=false;
+const MAX_SIZE=80*1024*1024, MAX_DURATION=180, TTL=25*60*1000;
+const allowed=new Set(['.mp4','.webm','.mov','.m4v','.mkv','.avi']);
+const upload=multer({dest:root,limits:{fileSize:MAX_SIZE,files:1},fileFilter:(req,file,cb)=>{
+ const ext=path.extname(file.originalname).toLowerCase();
+ cb(null,allowed.has(ext)&&file.mimetype.startsWith('video/'));
+}});
+const id=()=>crypto.randomBytes(12).toString('hex');
+function run(binary,args,{timeout=100000}={}){
+ return new Promise((resolve,reject)=>{
+  const proc=spawn(binary,args,{stdio:['ignore','pipe','pipe']});
+  let output='',error='',ended=false;
+  const timer=setTimeout(()=>{proc.kill('SIGKILL')},timeout);
+  proc.stdout.on('data',c=>output=(output+c).slice(-120000));
+  proc.stderr.on('data',c=>error=(error+c).slice(-120000));
+  proc.on('error',e=>{if(ended)return;ended=true;clearTimeout(timer);reject(e)});
+  proc.on('close',code=>{if(ended)return;ended=true;clearTimeout(timer);if(code===0)resolve({output,error});else reject(Error('Media processing failed: '+error.slice(-400)))});
+ });
+}
+async function probe(file){
+ const r=await run(ffprobe.path,['-v','error','-show_entries','format=duration','-show_entries','stream=codec_type,width,height','-of','json',file],{timeout:12000});
+ const data=JSON.parse(r.output),video=data.streams?.find(s=>s.codec_type==='video'),duration=Number(data.format?.duration);
+ if(!video||!Number.isFinite(duration)||duration<=0||duration>MAX_DURATION)throw Error('Supported video duration: 1 to 180 seconds');
+ if(!video.width||!video.height||video.width>3840||video.height>2160)throw Error('Unsupported video dimensions');
+ return {duration:Math.round(duration*10)/10,width:video.width,height:video.height};
+}
+function publicJob(t){return {id:t.id,status:t.status,createdAt:t.createdAt,sourceName:t.sourceName,meta:t.meta,outputs:t.outputs,error:t.error||null,analysis:t.analysis||null};}
+function getTask(req,res){const t=tasks.get(req.params.id);if(!t){res.status(404).json({error:'Video session not found or expired'});return null;}return t;}
+app.get('/health',(req,res)=>res.json({ok:true,service:'video-processing',version:1,mode:'lightweight-ffmpeg',aiAvailable:false}));
+app.get('/api/jobs/:id',(req,res)=>{const t=getTask(req,res);if(t)res.json(publicJob(t))});
+app.post('/api/upload',upload.single('video'),async(req,res)=>{
+ if(!req.file)return res.status(400).json({error:'Select an MP4, MOV, WebM, MKV or AVI video'});
+ const file=req.file.path;
+ try{
+  const meta=await probe(file),jobId=id(),task={id:jobId,sourceName:path.basename(req.file.originalname).slice(0,120),source:file,meta,createdAt:Date.now(),status:'ready',outputs:[]};
+  tasks.set(jobId,task);
+  res.status(201).json(publicJob(task));
+ }catch(e){await fsp.rm(file,{force:true});res.status(400).json({error:e.message})}
+});
+function serveFile(req,res,file,mime){
+ if(!fs.existsSync(file))return res.status(404).send('File missing');
+ const size=fs.statSync(file).size,range=req.headers.range;
+ res.setHeader('Accept-Ranges','bytes');
+ res.setHeader('Content-Type',mime);
+ res.setHeader('Cache-Control','private, no-store');
+ res.setHeader('Content-Disposition',req.path.includes('/download/')?'attachment; filename="processed-video.mp4"':'inline');
+ if(range){
+  const m=/^bytes=(\d+)-(\d*)$/.exec(range);
+  if(!m)return res.status(416).end();
+  const start=Number(m[1]),end=m[2]?Math.min(size-1,Number(m[2])):size-1;
+  if(start>=size||end<start)return res.status(416).end();
+  res.status(206).set({'Content-Range':'bytes '+start+'-'+end+'/'+size,'Content-Length':end-start+1});
+  fs.createReadStream(file,{start,end}).pipe(res);
+ }else {res.setHeader('Content-Length',size);fs.createReadStream(file).pipe(res)}
+}
+app.get('/api/jobs/:id/source',(req,res)=>{const t=getTask(req,res);if(t)serveFile(req,res,t.source,'video/mp4')});
+app.get('/api/jobs/:id/download/:file',(req,res)=>{
+ const t=getTask(req,res);if(!t)return;
+ const output=t.outputs.find(o=>o.file===req.params.file);
+ if(!output)return res.status(404).json({error:'Output not found'});
+ serveFile(req,res,output.path,'video/mp4');
+});
+function validSeconds(x,min,max){return typeof x==='number'&&Number.isFinite(x)&&x>=min&&x<=max}
+async function transcode(req,res,kind){
+ const t=getTask(req,res);if(!t)return;
+ if(processing)return res.status(429).json({error:'Processor busy. Try again after current job finishes.'});
+ if(t.status==='processing')return res.status(409).json({error:'Already processing'});
+ const b=req.body||{},opts=['-hide_banner','-nostdin','-y','-loglevel','error','-threads','1','-i',t.source];
+ let filters=[],start=0,end=t.meta.duration;
+ if(kind==='clip'){
+  start=Number(b.start);end=Number(b.end);
+  if(!validSeconds(start,0,t.meta.duration-1)||!validSeconds(end,start+1,t.meta.duration)||end-start>60)return res.status(400).json({error:'Choose a clip from 1 to 60 seconds within your video'});
+  opts.splice(6,0,'-ss',String(start));
+  opts.push('-t',String(end-start));
+ }
+ if(kind==='watermark'){
+  const {x,y,width,height}=b;
+  const n=[x,y,width,height];
+  if(!n.every(Number.isInteger)||x<1||y<1||width<10||height<10||x+width>=t.meta.width||y+height>=t.meta.height)return res.status(400).json({error:'Watermark box must fit inside video with at least 1px padding'});
+  filters.push('delogo=x='+x+':y='+y+':w='+width+':h='+height+':show=0');
+ }
+ if(kind==='vertical')filters.push('scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2');
+ if(kind==='compress')filters.push('scale=trunc(min(1280\\,iw)/2)*2:trunc(ih*min(1280\\,iw)/iw/2)*2');
+ if(filters.length)opts.push('-vf',filters.join(','));
+ opts.push('-map','0:v:0','-map','0:a?','-c:v','libx264','-preset','ultrafast','-threads','1','-crf',kind==='compress'?'33':'25','-pix_fmt','yuv420p','-c:a','aac','-b:a','96k','-movflags','+faststart');
+ const output=path.join(root,t.id+'-'+kind+'-'+Date.now()+'.mp4');
+ opts.push(output);
+ processing=true;t.status='processing';t.error=null;
+ res.status(202).json({id:t.id,status:'processing'});
+ run(ffmpeg,opts,{timeout:180000}).then(async()=>{
+  let st=await fsp.stat(output);
+  if(st.size>MAX_SIZE)throw Error('Output too large');
+  t.outputs.push({file:path.basename(output),kind,size:st.size,path:output});
+  t.status='ready';
+ }).catch(async(e)=>{t.error=e.message;t.status='failed';await fsp.rm(output,{force:true})}).finally(()=>{processing=false});
+}
+app.post('/api/jobs/:id/clip',(req,res)=>transcode(req,res,'clip'));
+app.post('/api/jobs/:id/watermark',(req,res)=>transcode(req,res,'watermark'));
+app.post('/api/jobs/:id/compress',(req,res)=>transcode(req,res,'compress'));
+app.post('/api/jobs/:id/vertical',(req,res)=>transcode(req,res,'vertical'));
+app.post('/api/jobs/:id/analyze',async(req,res)=>{
+ const t=getTask(req,res);if(!t)return;
+ if(processing)return res.status(429).json({error:'Processor busy'});
+ processing=true;t.status='processing';res.status(202).json({status:'processing',id:t.id});
+ const dur=t.meta.duration;
+ run(ffmpeg,['-hide_banner','-nostdin','-i',t.source,'-vf',"fps=1,scale=240:-2,select='gt(scene,0.27)',showinfo",'-an','-f','null','-'],{timeout:75000}).then(({error})=>{
+  const cutTimes=[...error.matchAll(/pts_time:([\d.]+)/g)].map(m=>Number(m[1])).filter(n=>n>0&&n<dur);
+  const length=Math.min(30,dur),candidates=[];
+  for(let s=0;s<=Math.max(0,dur-length);s+=Math.max(5,Math.round(length/2))){
+   const score=cutTimes.filter(c=>c>=s&&c<s+length).length;
+   candidates.push({start:Math.round(s),end:Math.min(dur,Math.round(s+length)),sceneChanges:score});
+  }
+  t.analysis={method:'scene-change heuristic (not AI)',clips:candidates.sort((a,b)=>b.sceneChanges-a.sceneChanges).slice(0,4)};
+  t.status='ready';
+ }).catch(e=>{t.error=e.message;t.status='failed'}).finally(()=>{processing=false});
+});
+setInterval(async()=>{const now=Date.now();for(const [key,t] of tasks){if(now-t.createdAt>TTL&&t.status!=='processing'){tasks.delete(key);await fsp.rm(t.source,{force:true});for(const o of t.outputs)await fsp.rm(o.path,{force:true})}}},60000).unref();
+app.use((e,req,res,next)=>res.status(e?.code==='LIMIT_FILE_SIZE'?413:400).json({error:e?.code==='LIMIT_FILE_SIZE'?'Max video upload 80 MB':e.message||'Invalid request'}));
+const port=Number(process.env.PORT||10000);
+app.listen(port,'0.0.0.0',()=>console.log('Video backend listening on '+port));
