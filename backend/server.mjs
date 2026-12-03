@@ -123,10 +123,14 @@ app.post('/api/jobs/:id/compress',(req,res)=>transcode(req,res,'compress'));
 app.post('/api/jobs/:id/vertical',(req,res)=>transcode(req,res,'vertical'));
 
 const allowedRatios=new Set(['original','9:16','16:9','1:1','4:5']);
-function ratioFilter(ratio,quality){
+function ratioFilter(ratio,quality,reframe={}){
+ const zoom=Number(reframe.zoom??1),panX=Number(reframe.panX??50),panY=Number(reframe.panY??50),mode=reframe.fill==='cover'?'cover':'contain';
+ if(!Number.isFinite(zoom)||zoom<1||zoom>2.5||!Number.isFinite(panX)||panX<0||panX>100||!Number.isFinite(panY)||panY<0||panY>100)throw Error('Invalid reframe parameters');
  if(ratio==='original')return quality==='480'?'scale=-2:480':quality==='720'?'scale=-2:720':'null';
  const [rw,rh]=ratio.split(':').map(Number),h=quality==='480'?480:720,w=Math.round(h*rw/rh/2)*2;
- return 'scale='+w+':'+h+':force_original_aspect_ratio=decrease,pad='+w+':'+h+':(ow-iw)/2:(oh-ih)/2';
+ if(mode==='contain'&&zoom===1)return 'scale='+w+':'+h+':force_original_aspect_ratio=decrease,pad='+w+':'+h+':(ow-iw)/2:(oh-ih)/2';
+ const scaledW=Math.round(w*zoom/2)*2,scaledH=Math.round(h*zoom/2)*2;
+ return 'scale='+scaledW+':'+scaledH+':force_original_aspect_ratio=increase,crop='+w+':'+h+':(iw-ow)*'+(panX/100).toFixed(3)+':(ih-oh)*'+(panY/100).toFixed(3);
 }
 app.post('/api/jobs/:id/generate',async(req,res)=>{
  const t=getTask(req,res);if(!t)return;
@@ -134,13 +138,15 @@ app.post('/api/jobs/:id/generate',async(req,res)=>{
  const clips=req.body?.clips,ratio=req.body?.ratio||'9:16',quality=String(req.body?.quality||'720');
  if(!Array.isArray(clips)||!clips.length||clips.length>5||!allowedRatios.has(ratio)||!['480','720'].includes(quality))return res.status(400).json({error:'Select 1–5 clips, aspect ratio and export quality'});
  const total=clips.reduce((sum,c)=>sum+Number(c.end)-Number(c.start),0);
+ const reframe=req.body?.reframe||{};let filter;
+ try{filter=ratioFilter(ratio,quality,reframe)}catch(e){return res.status(400).json({error:e.message})}
  if(total>180||!clips.every(c=>Number.isFinite(c.start)&&Number.isFinite(c.end)&&c.start>=0&&c.end>c.start&&c.end<=t.meta.duration+.01&&c.end-c.start<=60&&c.end-c.start>=1))return res.status(400).json({error:'Clip ranges must be valid; max 60 seconds each and 180 seconds combined'});
  processing=true;t.status='processing';t.error=null;t.progress={done:0,total:clips.length};
  res.status(202).json({id:t.id,status:'processing',total:clips.length});
  try{
   for(let i=0;i<clips.length;i++){
    const {start,end}=clips[i],out=path.join(root,t.id+'-clip-'+(i+1)+'-'+Date.now()+'.mp4');
-   const args=['-hide_banner','-nostdin','-y','-loglevel','error','-threads','1','-ss',String(start),'-i',t.source,'-t',String(end-start),'-vf',ratioFilter(ratio,quality),'-map','0:v:0','-map','0:a?','-c:v','libx264','-preset','ultrafast','-threads','1','-crf','27','-pix_fmt','yuv420p','-c:a','aac','-b:a','96k','-movflags','+faststart',out];
+   const args=['-hide_banner','-nostdin','-y','-loglevel','error','-threads','1','-ss',String(start),'-i',t.source,'-t',String(end-start),'-vf',filter,'-map','0:v:0','-map','0:a?','-c:v','libx264','-preset','ultrafast','-threads','1','-crf','27','-pix_fmt','yuv420p','-c:a','aac','-b:a','96k','-movflags','+faststart',out];
    try{await run(ffmpeg,args,{timeout:160000});const st=await fsp.stat(out);if(st.size>MAX_SIZE)throw Error('Output too large');t.outputs.push({file:path.basename(out),kind:'clip '+(i+1),size:st.size,path:out});}
    catch(e){await fsp.rm(out,{force:true});throw e}
    t.progress={done:i+1,total:clips.length};
