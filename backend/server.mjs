@@ -93,7 +93,7 @@ async function transcode(req,res,kind){
  if(kind==='clip'){
   start=Number(b.start);end=Number(b.end);
   if(!validSeconds(start,0,t.meta.duration-1)||!validSeconds(end,start+1,t.meta.duration)||end-start>60)return res.status(400).json({error:'Choose a clip from 1 to 60 seconds within your video'});
-  opts.splice(8,0,'-ss',String(start));
+  opts.splice(7,0,'-ss',String(start));
   opts.push('-t',String(end-start));
  }
  if(kind==='watermark'){
